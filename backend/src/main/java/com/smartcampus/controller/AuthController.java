@@ -22,6 +22,8 @@ import java.time.LocalDateTime;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 
 
@@ -35,6 +37,8 @@ public class AuthController {
     private final UserRepository userRepository;
     private final RoleRepository roleRepository;
     private final PasswordEncoder passwordEncoder;
+
+    private static final Logger log = LoggerFactory.getLogger(AuthController.class);
 
     // Temporary reset codes are kept in memory and expire after a short period.
     private final Map<String, PasswordResetToken> resetTokenStore = new ConcurrentHashMap<>();
@@ -61,6 +65,7 @@ public class AuthController {
         }
 
         boolean isExpired() {
+            log.info("Checking if reset token is expired. Current time: {}, Expiry time: {}", LocalDateTime.now(), expiryTime);
             return LocalDateTime.now().isAfter(expiryTime);
         }
     }
@@ -69,14 +74,16 @@ public class AuthController {
 
     @PostMapping("/login")
     public ResponseEntity<?> authenticateUser(@RequestBody LoginRequestDto loginRequest) {
-        System.out.println("[HIT] /api/auth/login reached for email: " + loginRequest.email);
+        log.info("Processing login request for email: {}", loginRequest.email);
 
 
         if (loginRequest.email == null || loginRequest.email.isBlank() || loginRequest.password == null || loginRequest.password.isBlank()) {
+            log.warn("Login request missing email or password. Email: {}, Password provided: {}", loginRequest.email, loginRequest.password != null);
             return ResponseEntity.badRequest().body("Error: Email and password must be provided.");
         }
 
         if (!loginRequest.email.matches("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+$")) {
+            log.warn("Login request has invalid email format: {}", loginRequest.email);
             return ResponseEntity.badRequest().body("Error: Invalid email format.");
         }
 
@@ -89,14 +96,16 @@ public class AuthController {
                     )
             );
 
+            log.info("Authentication successful for: {}", loginRequest.email);
+
             SecurityContextHolder.getContext().setAuthentication(authentication);
             String jwt = tokenProvider.generateToken(authentication);
 
-            System.out.println("[SUCCESS] JWT generated successfully for: " + loginRequest.email);
+            log.info("JWT generated successfully for: {}", loginRequest.email);
             return ResponseEntity.ok(new JwtResponseDto(jwt));
 
         } catch (Exception e) {
-            System.out.println("[ERROR] Authentication failed for " + loginRequest.email + ": " + e.getMessage());
+            log.error("Authentication failed for {}: {}", loginRequest.email, e.getMessage());
             return ResponseEntity.status(401).body("Authentication failed: " + e.getMessage());
         }
     }
@@ -105,29 +114,36 @@ public class AuthController {
     public ResponseEntity<?> registerUser(@RequestBody RegisterRequestDto registerRequest) {
         // Public registration always creates a least-privileged student account.
         if (userRepository.findByEmail(registerRequest.email).isPresent()) {
+            log.warn("Registration attempt with already used email: {}", registerRequest.email);
             return ResponseEntity.badRequest().body("Error: Email is already in use!");
         }
 
         if (registerRequest.password.length() < 8) {
+            log.warn("Registration attempt with short password for email: {}", registerRequest.email);
             return ResponseEntity.badRequest().body("Error: Password must be at least 8 characters long.");
         }
 
         if (registerRequest.name == null || registerRequest.name.isBlank()) {
+            log.warn("Registration attempt with missing name for email: {}", registerRequest.email);
             return ResponseEntity.badRequest().body("Error: Name is required.");
         }
 
         if (registerRequest.email == null || registerRequest.email.isBlank()) {
+            log.warn("Registration attempt with missing email.");
             return ResponseEntity.badRequest().body("Error: Email is required.");
         }
 
         if (!registerRequest.email.matches("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+$")) {
+            log.warn("Registration attempt with invalid email format: {}", registerRequest.email);
             return ResponseEntity.badRequest().body("Error: Invalid email format.");
         }
 
         if (registerRequest.password == null || registerRequest.password.isBlank()) {
+            log.warn("Registration attempt with missing password for email: {}", registerRequest.email);
             return ResponseEntity.badRequest().body("Error: Password is required.");
         }
     
+        log.info("Registration attempt for email: {}", registerRequest.email);
 
         Role studentRole = roleRepository.findByRoleName("STUDENT")
                 .orElseThrow(() -> new RuntimeException("Error: Default role not found in database."));
@@ -146,12 +162,15 @@ public class AuthController {
     @PostMapping("/forgot-password")
     public ResponseEntity<?> forgotPassword(@RequestBody ForgotPasswordRequestDto request) {
         if (request.email == null || request.email.isBlank()) {
+            log.warn("Forgot password request with missing email.");
             return ResponseEntity.badRequest().body("Error: Email is required.");
         }
 
+        log.info("Forgot password request for email: {}", request.email);
         Optional<User> userOpt = userRepository.findByEmail(request.email.trim());
         if (userOpt.isEmpty()) {
             // Return 404 if email not found
+            log.warn("Forgot password request for non-existent email: {}", request.email);
             return ResponseEntity.status(404).body("Error: No account found with that email address.");
         }
 
@@ -177,14 +196,17 @@ public class AuthController {
     @PostMapping("/reset-password")
     public ResponseEntity<?> resetPassword(@RequestBody ResetPasswordRequestDto request) {
         if (request.email == null || request.otp == null || request.newPassword == null) {
+            log.warn("Reset password request with missing fields.");
             return ResponseEntity.badRequest().body("Error: Email, OTP, and new password are required.");
         }
 
         if (request.newPassword.length() < 8) {
+            log.warn("Reset password request with short new password for email: {}", request.email);
             return ResponseEntity.badRequest().body("Error: Password must be at least 8 characters long.");
         }
 
         if (!request.email.matches("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+$")) {
+            log.warn("Reset password request has invalid email format: {}", request.email);
             return ResponseEntity.badRequest().body("Error: Invalid email format.");
         }
 
@@ -192,12 +214,15 @@ public class AuthController {
 
         String normalizedEmail = request.email.trim().toLowerCase();
         PasswordResetToken resetToken = resetTokenStore.get(normalizedEmail);
+        log.info("Reset password request for email: {}. Found reset token: {}", normalizedEmail, resetToken != null);
 
         if (resetToken == null) {
+            log.warn("Reset password request with no active reset token for email: {}", normalizedEmail);
             return ResponseEntity.badRequest().body("Error: No active password reset request found for this email.");
         }
 
         if (resetToken.isExpired()) {
+            log.warn("Reset password request with expired reset token for email: {}", normalizedEmail);
             resetTokenStore.remove(normalizedEmail);
             return ResponseEntity.badRequest().body("Error: Reset code has expired. Please request a new one.");
         }
@@ -207,6 +232,7 @@ public class AuthController {
         System.out.println("[PASSWORD RESET] Expected OTP: " + resetToken.token);
 
         if (!resetToken.token.equals(request.otp.trim())) {
+            log.warn("Reset password request with invalid OTP for email: {}", normalizedEmail);
             return ResponseEntity.badRequest().body("Error: Invalid reset code.");
         }
 

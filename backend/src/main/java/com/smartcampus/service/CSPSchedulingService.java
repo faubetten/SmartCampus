@@ -15,11 +15,12 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.slf4j.Logger;
 import java.time.LocalDateTime;
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import com.smartcampus.dto.RoomDetailsDto;
 import com.smartcampus.dto.BookingResponseDto;
+import java.util.Map;
+import java.util.Objects;
+import java.util.function.Function;
 
 
 
@@ -31,73 +32,78 @@ public class CSPSchedulingService {
     private final ReservationRepository reservationRepository;
     private final UserRepository userRepository;
     private final JdbcTemplate jdbcTemplate;
+    private final PythonRunner pythonRunner;
 
     private static final Logger log = LoggerFactory.getLogger(CSPSchedulingService.class);
 
     public CSPSchedulingService(RoomRepository roomRepository,
                                 ReservationRepository reservationRepository,
                                 UserRepository userRepository,
-                                JdbcTemplate jdbcTemplate) {
+                                JdbcTemplate jdbcTemplate,
+                                PythonRunner pythonRunner) {
         this.roomRepository = roomRepository;
         this.reservationRepository = reservationRepository;
         this.userRepository = userRepository;
         this.jdbcTemplate = jdbcTemplate;
+        this.pythonRunner = pythonRunner;
     }
 
+private record AvailableRoomsResult(List<Long> roomIds) {}
 
-public List<RoomDetailsDto> findAvailableRooms (int requestedCapacity, String roomType, LocalDateTime startTime, LocalDateTime endTime) {
-    // Start with rooms that satisfy the static capacity and type constraints.
 
-    if(startTime.isAfter(endTime) || startTime.isEqual(endTime)|| startTime.isBefore(LocalDateTime.now())|| endTime.isBefore(LocalDateTime.now())|| startTime == null || endTime == null) {
-        log.warn("findAvailableRooms: Invalid time window [{}, {}).", startTime, endTime);
-        return List.of(); // Return empty list for invalid time window
+public List<RoomDetailsDto> findAvailableRooms(int requestedCapacity,
+                                               String roomType,
+                                               LocalDateTime startTime,
+                                               LocalDateTime endTime) {
+                                                
+    if (startTime == null || endTime == null || !endTime.isAfter(startTime)) {
+        log.warn("Invalid time window provided: startTime={}, endTime={}", startTime, endTime);
+        return List.of();
     }
 
-    if (requestedCapacity <= 0) {
-        log.warn("findAvailableRooms: Invalid requested capacity {}.", requestedCapacity);
-        return List.of(); // Return empty list for invalid capacity
+    log.info("Finding available rooms with capacity {}, type {}, between {} and {}.", requestedCapacity, roomType, startTime, endTime);
+
+    List<Room> allRooms = roomRepository.findAll();
+    List<Map<String, Object>> reservationsPayload = reservationRepository.findAll().stream()
+            .map(r -> Map.<String, Object>of(
+                    "roomId", r.getRoomId(),
+                    "startTime", r.getStartTime().toString(),
+                    "endTime", r.getEndTime().toString(),
+                    "status", r.getStatus()
+            ))
+            .collect(Collectors.toList());
+
+    Map<String, Object> payload = Map.of(
+            "requestedCapacity", requestedCapacity,
+            "roomType", (roomType == null || roomType.isBlank()) ? "ALL" : roomType.trim().toUpperCase(),
+            "startTime", startTime.toString(),
+            "endTime", endTime.toString(),
+            "rooms", allRooms,
+            "reservations", reservationsPayload
+    );
+
+    log.info("Sending payload to Python script: {}", payload);
+
+    AvailableRoomsResult result = pythonRunner.run(
+            "csp_scheduling_service.py", payload, AvailableRoomsResult.class
+    );
+    log.info("Received result from Python script: {}", result);
+
+    if (result == null || result.roomIds() == null || result.roomIds().isEmpty()) {
+        log.warn("No available rooms found with capacity {}, type {}, between {} and {}.", requestedCapacity, roomType, startTime, endTime);
+        return List.of();
     }
 
-    List<Room> domainRooms;
+    Map<Long, Room> roomMap = allRooms.stream()
+            .collect(Collectors.toMap(Room::getId, Function.identity()));
 
-    if (roomType == null || roomType.isEmpty()|| roomType.equalsIgnoreCase("ANY")) {
-        log.info("findAvailableRooms: No specific room type requested, considering all available rooms.");
-        domainRooms = roomRepository.findByCapacityGreaterThanEqual(requestedCapacity);
-    } else {
-        log.info("findAvailableRooms: Specific room type requested: {}.", roomType);
-        domainRooms = roomRepository.findByCapacityGreaterThanEqualAndRoomType(requestedCapacity, roomType.trim().toUpperCase());
-    }
+    log.info("Found available rooms: {}", result.roomIds());
 
-    if (domainRooms.isEmpty()) {
-        log.warn("findAvailableRooms: No rooms match the requested capacity {} and type {}.", requestedCapacity, roomType);
-        return List.of(); // Return empty list if no rooms match the criteria
-    }
-
-    log.info("findAvailableRooms: Found {} rooms matching the requested capacity and type.", domainRooms.size());
-
-    // Sort the rooms by capacity in ascending order.
-    log.info("findAvailableRooms: Sorting rooms by capacity in ascending order.");
-    domainRooms.sort(Comparator.comparingInt(Room::getCapacity));
-    log.info("findAvailableRooms: Sorted rooms: {}.", domainRooms.stream().map(Room::getId).collect(Collectors.toList()));
-
-
-    // Filter out rooms that have conflicting reservations in the specified time window.
-    
-    log.info("findAvailableRooms: Filtering out rooms with conflicting reservations in the time window [{}, {}).", startTime, endTime);
-    
-    List<RoomDetailsDto> availableRooms = new ArrayList<>();
-    for(Room candidate : domainRooms){
-        var conflictingBookings = reservationRepository.findConflictingReservations(candidate.getId(), startTime, endTime);
-        if(conflictingBookings.isEmpty()){
-            availableRooms.add(enrichRoomDetails(candidate));
-        } else {
-            log.info("findAvailableRooms: Room {} has {} conflicting bookings in the time window [{}, {}).", candidate.getId(), conflictingBookings.size(), startTime, endTime);
-        }
-    }
-
-
-    log.info("findAvailableRooms: Found {} available rooms after filtering for time conflicts.", availableRooms.size());
-    return availableRooms;
+    return result.roomIds().stream()
+            .map(roomMap::get)
+            .filter(Objects::nonNull)
+            .map(this::enrichRoomDetails)
+            .collect(Collectors.toList());
 }
 
 
